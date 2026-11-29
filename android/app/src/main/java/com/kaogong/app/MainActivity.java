@@ -25,6 +25,8 @@ public class MainActivity extends BridgeActivity {
             // 内嵌浏览器：window.NativeWebView.open(url, title)。
             // 飞书知识库是私有的（302 到 accounts.feishu.cn），iframe 打不开，必须原生 WebView 带登录态。
             getBridge().getWebView().addJavascriptInterface(new WebBridge(this), "NativeWebView");
+            // 相册占用审计：window.NativeMedia.audit() / clean()（只统计/删除本 App 贡献的图）
+            getBridge().getWebView().addJavascriptInterface(new MediaAudit(this), "NativeMedia");
         } catch (Throwable t) {
             android.util.Log.w("NativeDB", "bridge 注册失败（将回退 sql.js）：" + t.getMessage());
         }

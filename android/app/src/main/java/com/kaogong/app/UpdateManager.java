@@ -42,6 +42,12 @@ public class UpdateManager {
     private volatile String pendingPath = "";
     /** 待应用的是增量包还是全量库 */
     private volatile boolean pendingIsDelta = false;      // 下载完成待应用的临时文件
+    /** 最近一次“有进展”的时间戳（字节增长/分块完成），用于判断后台被系统冻住 */
+    private volatile long dlBeat = System.currentTimeMillis();
+    /** App 下载线程句柄（判断是否被系统回收） */
+    private volatile Thread appThread = null;
+    /** 上次 start() 的 manifest 地址，用于断线重进前台后续传 */
+    private volatile String lastManifestUrls = "";
     private volatile boolean newAppAvailable = false;
     private volatile String newAppVersion = "";
     private volatile String newAppUrl = "";
@@ -112,8 +118,18 @@ public class UpdateManager {
      * Android 13+ 通知要运行时授权，没授权时前台服务的通知不显示（服务本身照跑）。
      * 从 Activity 弹一次系统对话框，用户点了以后每次下载都有进度条可看。
      */
-    private void ensureNotifPermission() {
+    /** 通知权限是否已给（Android 13+ 没授权时状态栏看不到下载进度） */
+    private boolean notifGranted() {
         try {
+            if (android.os.Build.VERSION.SDK_INT < 33) return true;
+            return context.checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                    == android.content.pm.PackageManager.PERMISSION_GRANTED;
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
+    private void ensureNotifPermission() {        try {
             if (android.os.Build.VERSION.SDK_INT < 33) return;
             if (!(context instanceof android.app.Activity)) return;
             final android.app.Activity a = (android.app.Activity) context;
@@ -132,6 +148,8 @@ public class UpdateManager {
     /** 开始检查 + 下载（异步）。manifestUrlsJson 是字符串数组的 JSON。 */
     @android.webkit.JavascriptInterface
     public void start(String manifestUrlsJson) {
+        lastManifestUrls = manifestUrlsJson == null ? "" : manifestUrlsJson;
+        dlBeat = System.currentTimeMillis();
         if (worker != null && worker.isAlive()) {
             message = "已有更新任务在进行";
             return;
@@ -378,6 +396,7 @@ public class UpdateManager {
             o.put("manifestSource", manifestSource);
             o.put("cachedManifest", usedCache);
             o.put("cacheAgeMin", usedCache ? cacheAgeMin() : 0);
+            o.put("notifOk", notifGranted());
             return o.toString();
         } catch (Throwable t) {
             return "{\"state\":\"error\",\"message\":\"" + t.getMessage() + "\"}";
@@ -767,6 +786,7 @@ public class UpdateManager {
                 int n;
                 long got = 0;
                 int lastPct = -1;
+                long lastBeatMs = 0;
                 while ((n = in.read(buf)) > 0) {
                     out.write(buf, 0, n);
                     got += n;
@@ -778,6 +798,16 @@ public class UpdateManager {
                             progress = Math.max(progress, pct);
                             message = (isGz ? "正在下载并解压 " : "下载中 ") + pct + "%  " + humanSize(got) + " / " + humanSize(total);
                             notifyProgress(pct, humanSize(got) + " / " + humanSize(total));
+                        }
+                    } else {
+                        // 代理 / 分块传输（chunked）时服务器不给 Content-Length，total 一直是 0。
+                        // 以前这里什么都不更新，界面上就是「进度条一直转、数字一直空」——
+                        // 现在照样按秒刷已下载量，让人看得见它在动。
+                        long nowMs = android.os.SystemClock.elapsedRealtime();
+                        if (nowMs - lastBeatMs > 900) {
+                            lastBeatMs = nowMs;
+                            message = (isGz ? "正在下载并解压 " : "下载中 ") + humanSize(got) + "（服务器没给总大小）";
+                            notifyProgress(progress, humanSize(got));
                         }
                     }
                 }
@@ -839,6 +869,7 @@ public class UpdateManager {
                 int pct = (int) (done >= totalBytes ? 100 : 99);
                 String txt = "正在校验 " + humanSize(done) + " / " + humanSize(totalBytes);
                 if (forApp) { appProgress = pct; } else { progress = pct; message = txt; }
+            dlBeat = System.currentTimeMillis();
                 notifyProgress(pct, txt);
             }
         }
@@ -936,6 +967,7 @@ public class UpdateManager {
                             int pct = (int) Math.min(92, shown * 100 / Math.max(1, fTotal));
                             if (forApp) { appProgress = pct; appDownloaded = shown; appTotal = fTotal; }
                             else { progress = pct; downloaded = shown; }
+                            dlBeat = System.currentTimeMillis();
                             notifyProgress(pct, humanSize(shown) + " / " + humanSize(fTotal));
                             continue;
                         }
@@ -1098,6 +1130,7 @@ public class UpdateManager {
         appDownloaded = 0;
         appTotal = newAppSize;
         new Thread(() -> {
+            appThread = Thread.currentThread();
             File out = new File(context.getCacheDir(), "shangan-update.apk");
             File stamp = new File(context.getCacheDir(), "shangan-update.ok");
             try {
@@ -1146,6 +1179,7 @@ public class UpdateManager {
                             appProgress = pct;
                             appDownloaded = got;
                             appTotal = total > 0 ? total : newAppSize;
+                            dlBeat = System.currentTimeMillis();
                             if (pct != lastPct) {
                                 lastPct = pct;
                                 notifyProgress(pct, humanSize(got) + " / " + humanSize(appTotal));
@@ -1176,8 +1210,35 @@ public class UpdateManager {
                 appState = "error";
                 message = "App 下载失败：" + t.getMessage();
                 DownloadService.stop();
+            } finally {
+                appThread = null;
             }
         }, "app-update").start();
+    }
+
+    /**
+     * 回到前台时调用：如果下载线程已经被系统回收，就按原来的 manifest 重新拉起（分块文件会续上）。
+     * 返回 running / restarted-app / restarted-tiku / stalled / stuck / idle。
+     */
+    @android.webkit.JavascriptInterface
+    public String resume() {
+        long idleMs = System.currentTimeMillis() - dlBeat;
+        boolean appDl = "downloading".equals(appState);
+        boolean tikuDl = "downloading".equals(state);
+        if (!appDl && !tikuDl) return "idle";
+        if (appDl) {
+            boolean alive = appThread != null && appThread.isAlive();
+            if (alive) return idleMs > 20000 ? "stalled" : "running";
+            appState = "idle";
+            downloadApp();
+            return "restarted-app";
+        }
+        boolean alive = worker != null && worker.isAlive();
+        if (alive) return idleMs > 20000 ? "stalled" : "running";
+        if (lastManifestUrls.isEmpty()) return "stuck";
+        state = "idle";
+        start(lastManifestUrls);
+        return "restarted-tiku";
     }
 
     /** 构造安装用的 Intent（FileProvider 授权读） */

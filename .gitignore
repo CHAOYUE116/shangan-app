@@ -33,3 +33,7 @@ Thumbs.db
 # 签名口令（跟 keystore 一起留在本机，绝不入库）
 android/keystore-pass.txt
 
+# 打包用的题库/图片库（900 MB 级，构建时拷入，不入库）
+android/app/src/main/assets/*.db
+android/app/src/main/assets/*.db.gz
+android/app/src/main/assets/db-version.txt
